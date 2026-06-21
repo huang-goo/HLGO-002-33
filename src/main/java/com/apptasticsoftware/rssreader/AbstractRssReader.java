@@ -49,6 +49,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.*;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import java.util.zip.GZIPInputStream;
 
@@ -86,6 +87,7 @@ public abstract class AbstractRssReader<C extends Channel, I extends Item> {
     private final HashMap<String, Map<String, BiConsumer<I, String>>> itemAttributes = new HashMap<>();
     private final Set<String> collectChildNodesForTag = Set.of("content", "summary");
     private boolean isInitialized;
+    private final ConcurrentHashMap<String, CacheEntry<I>> responseCache = new ConcurrentHashMap<>();
 
     /**
      * Constructor
@@ -356,6 +358,15 @@ public abstract class AbstractRssReader<C extends Channel, I extends Item> {
     }
 
     /**
+     * Clears all cached ETag and Last-Modified response headers.
+     * @return updated RSSReader.
+     */
+    public AbstractRssReader<C, I> clearCache() {
+        responseCache.clear();
+        return this;
+    }
+
+    /**
      * Sets the connection timeout for the http client.
      * The connection timeout is the time it takes to establish a connection to the server.
      * If set to zero the default value for {@link java.net.http.HttpClient.Builder#connectTimeout(Duration)} will be used.
@@ -584,7 +595,7 @@ public abstract class AbstractRssReader<C extends Channel, I extends Item> {
                 });
             } else {
                 // Read from http or https
-                return sendAsyncRequest(url).thenApply(processResponse());
+                return sendAsyncRequest(url).thenApply(processResponse(url));
             }
         } catch (IllegalArgumentException e) {
             return CompletableFuture.supplyAsync(() -> {
@@ -612,12 +623,31 @@ public abstract class AbstractRssReader<C extends Channel, I extends Item> {
         }
 
         headers.forEach(builder::header);
+
+        var cached = responseCache.get(url);
+        if (cached != null) {
+            if (cached.etag != null) {
+                builder.header("If-None-Match", cached.etag);
+            }
+            if (cached.lastModified != null) {
+                builder.header("If-Modified-Since", cached.lastModified);
+            }
+        }
+
         return httpClient.sendAsync(builder.GET().build(), HttpResponse.BodyHandlers.ofInputStream());
     }
 
-    private Function<HttpResponse<InputStream>, Stream<I>> processResponse() {
+    private Function<HttpResponse<InputStream>, Stream<I>> processResponse(String url) {
         return response -> {
             try {
+                if (response.statusCode() == 304) {
+                    var cached = responseCache.get(url);
+                    if (cached != null) {
+                        return cached.items.stream();
+                    }
+                    return Stream.empty();
+                }
+
                 if (response.statusCode() >= 400 && response.statusCode() < 600) {
                     throw new IOException(String.format("Response HTTP status code: %d", response.statusCode()));
                 }
@@ -630,7 +660,15 @@ public abstract class AbstractRssReader<C extends Channel, I extends Item> {
                 inputStream = new BufferedInputStream(inputStream);
                 removeBadData(inputStream);
                 var itemIterator = new RssItemIterator(response.uri().toString(), inputStream);
-                return AutoCloseStream.of(StreamUtil.asStream(itemIterator).onClose(itemIterator::close));
+                var items = StreamUtil.asStream(itemIterator).onClose(itemIterator::close).collect(Collectors.toList());
+
+                var etag = response.headers().firstValue("ETag").orElse(null);
+                var lastModified = response.headers().firstValue("Last-Modified").orElse(null);
+                if (etag != null || lastModified != null) {
+                    responseCache.put(url, new CacheEntry<>(etag, lastModified, items));
+                }
+
+                return items.stream();
             } catch (IOException e) {
                 throw new CompletionException(e);
             }
@@ -680,6 +718,18 @@ public abstract class AbstractRssReader<C extends Channel, I extends Item> {
                     LOGGER.log(Level.WARNING, "Failed to close resource. ", e);
                 }
             }
+        }
+    }
+
+    private static class CacheEntry<I> {
+        private final String etag;
+        private final String lastModified;
+        private final List<I> items;
+
+        CacheEntry(String etag, String lastModified, List<I> items) {
+            this.etag = etag;
+            this.lastModified = lastModified;
+            this.items = items;
         }
     }
 
